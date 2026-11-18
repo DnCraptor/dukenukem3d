@@ -8,6 +8,7 @@
 #include "direct.h"
 #include "dos_mem.h"
 #include "dos_process.h"
+#include "dos_phys.h"
 #include "ez.h"
 #include "dos_vect.h"
 #include "cpu.h"
@@ -1295,48 +1296,6 @@ int read(int handle, void *buffer, unsigned int count)
 
         if (regs.x.cflag)
         {
-            unsigned dos_error = (unsigned)regs.w.ax & 0xffu;
-
-            /*
-             * Diagnose ERROR_INVALID_HANDLE only after the failing AH=3Fh.
-             * This extra AH=51h call therefore cannot affect the failure.
-             *
-             * Border code:
-             *   4M JJ HH EE
-             *   M  = current PSP max-files (low 6 bits, added to 0x40)
-             *   JJ = JFT entry for handle HH (FF=closed, FE=out of range)
-             *   HH = handle passed to read()
-             *   EE = DOS error (06 = invalid handle)
-             */
-            if (dos_error == 0x06u)
-            {
-                union REGS pspregs = {0};
-                uint16_t psp_seg;
-                uint16_t maxfiles;
-                uint16_t jft_off;
-                uint16_t jft_seg;
-                unsigned jft_entry = 0xfeu;
-
-                pspregs.h.ah = 0x51;
-                int386(0x21, &pspregs, &pspregs);
-                psp_seg = pspregs.w.bx;
-
-                maxfiles = *(volatile uint16_t *)
-                    dos_guest_far_ptr(psp_seg, 0x32);
-                jft_off = *(volatile uint16_t *)
-                    dos_guest_far_ptr(psp_seg, 0x34);
-                jft_seg = *(volatile uint16_t *)
-                    dos_guest_far_ptr(psp_seg, 0x36);
-
-                if ((unsigned)handle < maxfiles)
-                {
-                    volatile uint8_t *jft =
-                        (volatile uint8_t *)dos_guest_far_ptr(jft_seg, jft_off);
-                    jft_entry = jft[(unsigned)handle];
-                }
-
-            }
-
             return total ? (int)total : -1;
         }
 
@@ -1504,6 +1463,11 @@ struct native_dos_FILE
     int eof;
     int is_static;
     int text_mode;
+    int is_mem;              /* 1 = memory-backed (fmemopen) stream */
+    unsigned char *mem;      /* backing buffer (not owned by the stream) */
+    size_t mem_pos;          /* current offset */
+    size_t mem_len;          /* valid bytes (high-water mark for writes) */
+    size_t mem_cap;          /* buffer capacity */
 };
 
 static struct native_dos_FILE native_stdout_file = {1, 0, 1, 1};
@@ -1723,10 +1687,36 @@ FILE *fopen(const char *filename, const char *mode)
         return NULL;
     }
 
+    /* malloc does not clear: a stale is_mem would turn this into a memory
+       stream (reads from garbage, fclose leaking the handle) */
+    memset(stream, 0, sizeof(*stream));
     stream->handle = handle;
+    stream->text_mode = strchr(mode, 'b') == NULL;
+    return stream;
+}
+
+FILE *fmemopen(void *buf, size_t size, const char *mode)
+{
+    FILE *stream;
+
+    if (!buf || !mode || mode[0] == '\0')
+        return NULL;
+
+    stream = (FILE *)malloc(sizeof(*stream));
+    if (!stream)
+        return NULL;
+
+    stream->handle = -1;
     stream->eof = 0;
     stream->is_static = 0;
-    stream->text_mode = strchr(mode, 'b') == NULL;
+    stream->text_mode = 0;
+    stream->is_mem = 1;
+    stream->mem = (unsigned char *)buf;
+    stream->mem_pos = 0;
+    stream->mem_cap = size;
+    /* read streams expose the whole buffer; write streams start empty and
+       grow (high-water) as bytes are written. */
+    stream->mem_len = (mode[0] == 'r') ? size : 0;
     return stream;
 }
 
@@ -1739,6 +1729,12 @@ int fclose(FILE *stream)
 
     if (stream->is_static)
         return 0;
+
+    if (stream->is_mem)
+    {
+        free(stream);
+        return 0;
+    }
 
     rc = close(stream->handle);
     free(stream);
@@ -1757,6 +1753,21 @@ size_t fread(void *buffer, size_t size, size_t count, FILE *stream)
         return 0;
 
     total = size * count;
+    if (stream->is_mem)
+    {
+        size_t avail = (stream->mem_pos < stream->mem_len)
+                     ? stream->mem_len - stream->mem_pos : 0;
+        if (avail < total)
+        {
+            total = avail;
+            stream->eof = 1;
+        }
+        if (total == 0)
+            return 0;
+        memcpy(buffer, stream->mem + stream->mem_pos, total);
+        stream->mem_pos += total;
+        return total / size;
+    }
     got = read(stream->handle, buffer, (unsigned int)total);
     if (got <= 0)
     {
@@ -1783,6 +1794,16 @@ size_t fwrite(const void *buffer, size_t size, size_t count, FILE *stream)
         return 0;
 
     total = size * count;
+    if (stream->is_mem)
+    {
+        if (stream->mem_pos + total > stream->mem_cap)
+            return 0;
+        memcpy(stream->mem + stream->mem_pos, buffer, total);
+        stream->mem_pos += total;
+        if (stream->mem_pos > stream->mem_len)
+            stream->mem_len = stream->mem_pos;
+        return count;
+    }
     written = native_stream_write(stream, (const char *)buffer, total);
     if (written < 0)
         return 0;
@@ -1795,6 +1816,25 @@ int fseek(FILE *stream, long offset, int origin)
     if (!stream)
         return -1;
 
+    if (stream->is_mem)
+    {
+        long base;
+        long np;
+        switch (origin)
+        {
+            case SEEK_SET: base = 0; break;
+            case SEEK_CUR: base = (long)stream->mem_pos; break;
+            case SEEK_END: base = (long)stream->mem_len; break;
+            default: return -1;
+        }
+        np = base + offset;
+        if (np < 0 || (size_t)np > stream->mem_cap)
+            return -1;
+        stream->mem_pos = (size_t)np;
+        stream->eof = 0;
+        return 0;
+    }
+
     if (lseek(stream->handle, (int32_t)offset, origin) < 0)
         return -1;
 
@@ -1806,6 +1846,9 @@ long ftell(FILE *stream)
 {
     if (!stream)
         return -1;
+
+    if (stream->is_mem)
+        return (long)stream->mem_pos;
 
     return (long)lseek(stream->handle, 0, SEEK_CUR);
 }
@@ -1943,12 +1986,6 @@ int fscanf(FILE *stream, const char *format, ...)
 #define DOS_OS_API_SYS_TABLE_BASE ((void *)(0x10100000ul))
 #endif
 
-static volatile uint16_t *dos_vector_ivt_word(unsigned intno)
-{
-    return (volatile uint16_t *)(uintptr_t)
-        (0x11000000ul + ((uint32_t)(intno & 0xffu) << 2));
-}
-
 static dos_native_vector_handler_t *dos_vector_handler_table(void)
 {
     const unsigned long *table =
@@ -1960,32 +1997,51 @@ bool dos_native_setvect(dos_native_vector_t *state,
                         unsigned intno,
                         dos_native_vector_handler_t handler)
 {
-    volatile uint16_t *ivt;
+    uint32_t ivt;
+    uint32_t stub;
+    uint16_t off;
+    uint16_t seg;
     dos_native_vector_handler_t *handlers;
 
     if (!state || !handler || intno > 0xffu || state->installed)
         return false;
 
-    ivt = dos_vector_ivt_word(intno);
     handlers = dos_vector_handler_table();
     if (!handlers)
         return false;
 
+    /*
+     * ABI 21 firmware may use the ROM entry table of 0F FF <intno> stubs
+     * instead of the original FFE0:00nn traps. INT FFh keeps its separate
+     * callback entry at FFE0:00FF in both layouts.
+     */
+    ivt = (uint32_t)intno * 4u;
+    off = (uint16_t)intno;
+    seg = 0xFFE0u;
+    stub = 0xFC700u + 3u * intno;
+    if (intno != 0xffu && dos_phys_read8(stub) == 0x0fu &&
+        dos_phys_read8(stub + 1u) == 0xffu &&
+        dos_phys_read8(stub + 2u) == intno)
+    {
+        off = (uint16_t)(stub - 0xF0000u);
+        seg = 0xF000u;
+    }
+
     state->intno = (uint16_t)intno;
-    state->old_off = ivt[0];
-    state->old_seg = ivt[1];
+    state->old_off = dos_phys_read16(ivt);
+    state->old_seg = dos_phys_read16(ivt + 2u);
     state->old_handler = handlers[intno];
 
     handlers[intno] = handler;
-    ivt[0] = (uint16_t)intno;
-    ivt[1] = 0xFFE0u;
+    dos_phys_write16(ivt, off);
+    dos_phys_write16(ivt + 2u, seg);
     state->installed = true;
     return true;
 }
 
 void dos_native_restorevect(dos_native_vector_t *state)
 {
-    volatile uint16_t *ivt;
+    uint32_t ivt;
     dos_native_vector_handler_t *handlers;
     unsigned intno;
 
@@ -1993,11 +2049,11 @@ void dos_native_restorevect(dos_native_vector_t *state)
         return;
 
     intno = state->intno;
-    ivt = dos_vector_ivt_word(intno);
+    ivt = (uint32_t)intno * 4u;
     handlers = dos_vector_handler_table();
 
-    ivt[0] = state->old_off;
-    ivt[1] = state->old_seg;
+    dos_phys_write16(ivt, state->old_off);
+    dos_phys_write16(ivt + 2u, state->old_seg);
     if (handlers)
         handlers[intno] = state->old_handler;
 
@@ -2046,81 +2102,81 @@ void _enable(void)
     get_PC()->cpu->flags.bits.IF = 1;
 }
 
-static int dos_ptr_to_far(const void *ptr, uint16_t *seg, uint16_t *off)
+/*
+ * findfirst/findnext. DOS reads the pattern and keeps the DTA in guest
+ * memory, which the program's own data is not when its image sits in
+ * PSRAM; so both live in a small DOS block of their own, allocated on first
+ * use. The DTA stays there between findfirst and findnext (the I/O staging
+ * buffer is reused by every read/write and cannot hold it).
+ */
+#define DOS_FIND_DTA      0u            /* DOS 2+ DTA, 43 bytes used */
+#define DOS_FIND_PATTERN  64u
+#define DOS_FIND_SIZE     256u
+
+static uint16_t dos_find_segment;
+static unsigned char *dos_find_mem;
+
+static int dos_find_ensure(void)
 {
-    uintptr_t p = (uintptr_t)ptr;
-    uint32_t linear;
+    union REGS regs = {0};
 
-    if (p < (uintptr_t)DOS_GUEST_RAM_BASE)
+    if (dos_find_mem)
+        return 0;
+    regs.h.ah = 0x48;
+    regs.w.bx = (uint16_t)(DOS_FIND_SIZE / 16u);
+    int386(0x21, &regs, &regs);
+    if (regs.x.cflag)
         return -1;
-    linear = (uint32_t)(p - (uintptr_t)DOS_GUEST_RAM_BASE);
-    if (linear > 0xfffffu)
-        return -1;
-
-    *seg = (uint16_t)(linear >> 4);
-    *off = (uint16_t)(linear & 15u);
+    dos_find_segment = regs.w.ax;
+    dos_find_mem = (unsigned char *)dos_guest_far_ptr(dos_find_segment, 0);
     return 0;
 }
 
-/* DOS 2+ findfirst/findnext DTA layout. */
-static unsigned char dos_find_dta[64];
-
 static int dos_set_find_dta(void)
 {
-    union REGS inregs;
-    union REGS outregs;
-    struct SREGS segregs;
-    uint16_t seg;
-    uint16_t off;
+    union REGS regs = {0};
 
-    if (dos_ptr_to_far(dos_find_dta, &seg, &off) != 0)
+    if (dos_find_ensure() != 0)
         return -1;
-
-    memset(&inregs, 0, sizeof(inregs));
-    memset(&outregs, 0, sizeof(outregs));
-    segread(&segregs);
-    segregs.ds = seg;
-    inregs.h.ah = 0x1a;
-    inregs.w.dx = off;
-    int386x(0x21, &inregs, &outregs, &segregs);
-    return outregs.x.cflag ? (int)outregs.w.ax : 0;
+    regs.h.ah = 0x1a;
+    regs.w.dx = DOS_FIND_DTA;
+    native_int21_with_ds(dos_find_segment, &regs);
+    return regs.x.cflag ? (int)regs.w.ax : 0;
 }
 
 static void dos_copy_find_result(struct find_t *info)
 {
+    const unsigned char *dta = dos_find_mem + DOS_FIND_DTA;
     unsigned int i;
 
-    info->attrib = dos_find_dta[21];
-    for (i = 0; i < 13 && dos_find_dta[30 + i] != 0; ++i)
-        info->name[i] = (char)dos_find_dta[30 + i];
+    info->attrib = dta[21];
+    for (i = 0; i < 13 && dta[30 + i] != 0; ++i)
+        info->name[i] = (char)dta[30 + i];
     info->name[i] = '\0';
 }
 
 int _dos_findfirst(const char *pattern, unsigned attrib, struct find_t *info)
 {
-    union REGS inregs;
-    union REGS outregs;
-    struct SREGS segregs;
-    uint16_t seg;
-    uint16_t off;
+    union REGS regs = {0};
+    size_t length;
     int rc;
 
+    if (!pattern || !info)
+        return -1;
     rc = dos_set_find_dta();
     if (rc != 0)
         return rc;
-    if (dos_ptr_to_far(pattern, &seg, &off) != 0)
+    length = strlen(pattern) + 1;
+    if (length > DOS_FIND_SIZE - DOS_FIND_PATTERN)
         return -1;
+    memcpy(dos_find_mem + DOS_FIND_PATTERN, pattern, length);
 
-    memset(&inregs, 0, sizeof(inregs));
-    memset(&outregs, 0, sizeof(outregs));
-    segread(&segregs);
-    segregs.ds = seg;
-    inregs.h.ah = 0x4e;
-    inregs.w.cx = (uint16_t)attrib;
-    inregs.w.dx = off;
-    int386x(0x21, &inregs, &outregs, &segregs);
-    if (outregs.x.cflag)
-        return (int)outregs.w.ax;
+    regs.h.ah = 0x4e;
+    regs.w.cx = (uint16_t)attrib;
+    regs.w.dx = DOS_FIND_PATTERN;
+    native_int21_with_ds(dos_find_segment, &regs);
+    if (regs.x.cflag)
+        return (int)regs.w.ax;
 
     dos_copy_find_result(info);
     return 0;
@@ -2128,20 +2184,19 @@ int _dos_findfirst(const char *pattern, unsigned attrib, struct find_t *info)
 
 int _dos_findnext(struct find_t *info)
 {
-    union REGS inregs;
-    union REGS outregs;
+    union REGS regs = {0};
     int rc;
 
+    if (!info)
+        return -1;
     rc = dos_set_find_dta();
     if (rc != 0)
         return rc;
 
-    memset(&inregs, 0, sizeof(inregs));
-    memset(&outregs, 0, sizeof(outregs));
-    inregs.h.ah = 0x4f;
-    int386(0x21, &inregs, &outregs);
-    if (outregs.x.cflag)
-        return (int)outregs.w.ax;
+    regs.h.ah = 0x4f;
+    int386(0x21, &regs, &regs);
+    if (regs.x.cflag)
+        return (int)regs.w.ax;
 
     dos_copy_find_result(info);
     return 0;
