@@ -150,12 +150,16 @@ void TSM_Install(int rate)
 
     if (!g_installed)
     {
+        uint32_t pm;
+
         g_tick = 0;
         g_now_us = 0;
         g_frac_q16 = 0;
         tsm_set_rate();
+        pm = tsm_irq_save();
         g_prev_tsr0 = set_tsr0_callback(tsm_tsr0);
         g_installed = 1;
+        tsm_irq_restore(pm);
     }
 }
 
@@ -235,10 +239,16 @@ void TSM_ResumeService(int id)
 void TSM_Remove(void)
 {
     uint32_t pm = tsm_irq_save();
+    if (g_installed)
+    {
+        /* The firmware timer outlives the application's code and data. */
+        set_tsr0_callback(g_prev_tsr0);
+        g_prev_tsr0 = NULL;
+        g_installed = 0;
+    }
     memset((void *)g_slots, 0, sizeof(g_slots));
     g_dispatching = 0;
     tsm_irq_restore(pm);
-    /* TSR0 hook stays installed; g_prev_tsr0 keeps the emulated PIT/IRQ0 path. */
 }
 
 /*
