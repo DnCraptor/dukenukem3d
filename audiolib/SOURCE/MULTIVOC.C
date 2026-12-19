@@ -883,11 +883,16 @@ static void MV_MixOnePage
 /*---------------------------------------------------------------------
    Function: MV_ServiceVocAt
 
-   DMA cards: the DMA plays page dmapage. Clear the pages it has finished
-   since the last call (so a late mixer replays silence, never old audio),
-   release the voices whose last page has played, and keep pages
-   [ dmapage+1 .. dmapage+lookahead ] mixed. A position that went back (a
-   new DMA reading slightly behind the extrapolated one) changes nothing.
+   DMA cards: the DMA plays page dmapage. Clear the pages before
+   dmapage-1 (so a late mixer replays silence, never old audio), release
+   the voices whose last page has played, and keep pages
+   [ dmapage+1 .. dmapage+lookahead ] mixed. dmapage only moves forward
+   (MV_ServiceVocIRQ).
+
+   Page dmapage-1 is kept: the firmware reads the DMA bytes up to a few
+   milliseconds after their time (its DMA pump runs once a millisecond,
+   not while the foreground is in the 8237/SB16 code). Clearing it as soon
+   as the extrapolated position left it cut the tail of every page.
 ---------------------------------------------------------------------*/
 
 static void MV_ServiceVocAt
@@ -899,20 +904,20 @@ static void MV_ServiceVocAt
    {
    int ahead;
    int guard;
+   int keep;
 
    if ( ( dmapage < 0 ) || ( dmapage >= MV_NumberOfBuffers ) )
       {
       return;
       }
 
-   ahead = ( dmapage - MV_PlayPage + MV_NumberOfBuffers ) % MV_NumberOfBuffers;
-   if ( ahead > MV_NumberOfBuffers / 2 )
-      {
-      return;
-      }
+   // MV_PlayPage: the oldest page not cleared yet, it trails dmapage by one.
+   // Right after the start keep is behind MV_PlayPage: nothing to clear.
+   keep  = ( dmapage - 1 + MV_NumberOfBuffers ) % MV_NumberOfBuffers;
+   ahead = ( keep - MV_PlayPage + MV_NumberOfBuffers ) % MV_NumberOfBuffers;
 
-   // Clear every page the DMA has finished with since we last looked.
-   while( MV_PlayPage != dmapage )
+   // Clear every page the DMA has finished with, but the previous one.
+   while( ( ahead <= MV_NumberOfBuffers / 2 ) && ( MV_PlayPage != keep ) )
       {
       ClearBuffer_DW( MV_MixBuffer[ MV_PlayPage ], MV_Silence,
          MV_BufferSize >> 2 );
@@ -985,7 +990,17 @@ void MV_ServiceVocIRQ
    pos = MV_BufferMask ? ( pos & MV_BufferMask ) :
       ( pos % ( unsigned long )MV_BufferLength );
    page = ( int )( pos >> MV_BuffShift );
+
+   // Forward only. A new 8237 reading can put the extrapolated position a
+   // little behind the previous one; stepping back across a page boundary
+   // would restart the mix window and mix the pages ahead a second time,
+   // from voices already past them (a jump in the sound).
    if ( page == MV_IrqPage )
+      {
+      return;
+      }
+   if ( ( ( page - MV_IrqPage + MV_NumberOfBuffers ) % MV_NumberOfBuffers ) >
+        MV_NumberOfBuffers / 2 )
       {
       return;
       }
