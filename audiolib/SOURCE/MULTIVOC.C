@@ -286,6 +286,86 @@ unsigned long MV_MixPosition;
 
 int MV_ErrorCode = MV_Ok;
 
+/*---------------------------------------------------------------------
+   Mixing from the TSR0 IRQ (DMA cards).
+
+   On DOS the mixer ran from the sound card IRQ, one page ahead of the DMA.
+   Here the foreground services the emulator once per game frame (30..100 ms,
+   much longer at a level start); mixing only from that cooperative point
+   ran out of mixed pages on long frames and the DMA played silence or old
+   pages: stutter. Once playback runs, MV_ServiceVocIRQ() mixes from the
+   44.1 kHz TSR0 callback whenever the DMA enters a new page.
+
+   The IRQ must not touch the 8237 ports: the firmware services DMA and the
+   SB16 on those accesses. It extrapolates the DMA position from the last
+   one the foreground read (MV_ServiceVoc, from the TSM service) with the
+   RP2350 microsecond timer, the clock the firmware paces the DMA with.
+
+   The IRQ and the foreground run on the same core, so the IRQ only has to
+   stay out while the foreground is inside a voice-list or voice update:
+   MV_Lock() counts those sections (MV_FgBusy) and the IRQ skips the tick
+   (the next one comes 22 us later). From the IRQ itself MV_Lock() is a
+   no-op: nothing preempts it on this core. Voice-stop callbacks from the
+   IRQ are queued (MV_QueueCallback) and run from TSM_Yield.
+---------------------------------------------------------------------*/
+
+#define MV_IRQ_LOOKAHEAD 3
+#define MV_LOCK_IRQ      0xFFFFFFFFu
+/* RP2350 TIMER0 TIMERAWL: the firmware's get_uticks() (time_us_32). */
+#define MV_TIMER_US      ( *( volatile unsigned long * )0x400b0028u )
+
+static volatile int           MV_FgBusy;
+static volatile int           MV_IrqMix;
+static volatile int           MV_IrqArm;   /* playback started, rate and channel known */
+static volatile int           MV_IrqPage = -1;
+static volatile unsigned long MV_CalPos;
+static volatile unsigned long MV_CalUs;
+static unsigned long          MV_BytesPerUsQ20;
+static unsigned long          MV_BufferMask;     /* MV_BufferLength - 1, a power of two */
+
+static void MV_ServiceVocAt( int dmapage, int lookahead );
+
+static inline int MV_InIrq
+   (
+   void
+   )
+
+   {
+   unsigned long ipsr;
+   __asm volatile ( "mrs %0, ipsr" : "=r"( ipsr ) );
+   return ( ipsr & 0x1ffu ) != 0;
+   }
+
+static unsigned MV_Lock
+   (
+   void
+   )
+
+   {
+   if ( MV_InIrq() )
+      {
+      return( MV_LOCK_IRQ );
+      }
+   MV_FgBusy++;
+   __atomic_signal_fence( __ATOMIC_SEQ_CST );
+   return( ( unsigned )DisableInterrupts() );
+   }
+
+static void MV_Unlock
+   (
+   unsigned flags
+   )
+
+   {
+   if ( flags == MV_LOCK_IRQ )
+      {
+      return;
+      }
+   RestoreInterrupts( flags );
+   __atomic_signal_fence( __ATOMIC_SEQ_CST );
+   MV_FgBusy--;
+   }
+
 #define MV_SetErrorCode( status ) \
    MV_ErrorCode   = ( status );
 
@@ -545,10 +625,10 @@ void MV_PlayVoice
       voice->Active[ buffer ] = TRUE;
       }
 
-   flags = DisableInterrupts();
+   flags = MV_Lock();
    LL_SortedInsertion( &VoiceList, voice, prev, next, VoiceNode, priority );
 
-   RestoreInterrupts( flags );
+   MV_Unlock( flags );
    }
 
 
@@ -566,13 +646,13 @@ void MV_StopVoice
    {
    unsigned  flags;
 
-   flags = DisableInterrupts();
+   flags = MV_Lock();
 
    // move the voice from the play list to the free list
    LL_Remove( voice, next, prev );
    LL_Add( &VoicePool, voice, next, prev );
 
-   RestoreInterrupts( flags );
+   MV_Unlock( flags );
    }
 
 
@@ -801,46 +881,32 @@ static void MV_MixOnePage
    }
 
 /*---------------------------------------------------------------------
-   Function: MV_ServiceVoc
+   Function: MV_ServiceVocAt
 
-   For DMA cards, keep a lookahead window of pages mixed *ahead* of the
-   current 8237 position, so a delayed cooperative service point can never
-   let the DMA replay a stale page (that replay is the audible echo).  The
-   previous code only kept one page ahead and skipped the pages the DMA had
-   already passed, which replayed as an echo.  Non-DMA cards mix one page
-   per call.
+   DMA cards: the DMA plays page dmapage. Clear the pages it has finished
+   since the last call (so a late mixer replays silence, never old audio),
+   release the voices whose last page has played, and keep pages
+   [ dmapage+1 .. dmapage+lookahead ] mixed. A position that went back (a
+   new DMA reading slightly behind the extrapolated one) changes nothing.
 ---------------------------------------------------------------------*/
 
-/*---------------------------------------------------------------------
-   Function: MV_ServiceVocClose
-
-   Tracks the DMA read pointer and clears the pages the card has already
-   played back to silence, advancing MV_PlayPage, so the DMA replays silence
-   rather than stale audio. It touches no voice state and calls no game
-   callback. It reads the 8237 through I/O ports, so it must not run from the
-   TSR0 IRQ: the firmware services DMA and the SB16 on those port writes, and
-   doing that from the IRQ re-entered the SB16 output while the foreground was
-   inside it (silent sound effects). MV_ServiceVoc() calls it first.
----------------------------------------------------------------------*/
-
-void MV_ServiceVocClose
+static void MV_ServiceVocAt
    (
-   void
+   int dmapage,
+   int lookahead
    )
 
    {
-   char *buffer;
-   int   dmapage;
+   int ahead;
+   int guard;
 
-   if ( !MV_Installed || ( MV_DMAChannel < 0 ) )
+   if ( ( dmapage < 0 ) || ( dmapage >= MV_NumberOfBuffers ) )
       {
       return;
       }
 
-   buffer  = ( char * )DMA_GetCurrentPos( MV_DMAChannel );
-   dmapage = ( ( unsigned )( buffer - MV_MixBuffer[ 0 ] ) ) >> MV_BuffShift;
-
-   if ( ( dmapage < 0 ) || ( dmapage >= MV_NumberOfBuffers ) )
+   ahead = ( dmapage - MV_PlayPage + MV_NumberOfBuffers ) % MV_NumberOfBuffers;
+   if ( ahead > MV_NumberOfBuffers / 2 )
       {
       return;
       }
@@ -857,8 +923,85 @@ void MV_ServiceVocClose
          MV_PlayPage -= MV_NumberOfBuffers;
          }
       }
+
+   MV_DeleteDeadVoices( dmapage );
+
+   if ( lookahead < 1 )
+      {
+      lookahead = 1;
+      }
+
+   // If the DMA caught up to (or overran) the mix page, restart the fill
+   // window one page ahead of it.
+   ahead = ( MV_MixPage - dmapage + MV_NumberOfBuffers ) % MV_NumberOfBuffers;
+   if ( ( ahead == 0 ) || ( ahead > lookahead + 1 ) )
+      {
+      MV_MixPage = ( dmapage + 1 ) % MV_NumberOfBuffers;
+      }
+
+   for ( guard = 0; guard < MV_NumberOfBuffers; guard++ )
+      {
+      ahead = ( MV_MixPage - dmapage + MV_NumberOfBuffers ) % MV_NumberOfBuffers;
+      if ( ahead > lookahead )
+         {
+         break;
+         }
+      MV_MixOnePage();
+      MV_MixPage++;
+      if ( MV_MixPage >= MV_NumberOfBuffers )
+         {
+         MV_MixPage -= MV_NumberOfBuffers;
+         }
+      }
    }
 
+
+/*---------------------------------------------------------------------
+   Function: MV_ServiceVocIRQ
+
+   Called from the TSR0 callback (PORTABLE_TSM.C) 44100 times a second.
+   Cheap unless the extrapolated DMA position entered a new page.
+---------------------------------------------------------------------*/
+
+void MV_ServiceVocIRQ
+   (
+   void
+   )
+
+   {
+   unsigned long elapsed;
+   unsigned long pos;
+   int page;
+
+   if ( !MV_IrqMix || MV_FgBusy )
+      {
+      return;
+      }
+
+   elapsed = MV_TIMER_US - MV_CalUs;
+   pos = MV_CalPos + ( unsigned long )
+      ( ( ( unsigned long long )elapsed * MV_BytesPerUsQ20 ) >> 20 );
+   // TotalBufferSize is a power of two: no division in the IRQ.
+   pos = MV_BufferMask ? ( pos & MV_BufferMask ) :
+      ( pos % ( unsigned long )MV_BufferLength );
+   page = ( int )( pos >> MV_BuffShift );
+   if ( page == MV_IrqPage )
+      {
+      return;
+      }
+   MV_IrqPage = page;
+   MV_ServiceVocAt( page, MV_IRQ_LOOKAHEAD );
+   }
+
+
+/*---------------------------------------------------------------------
+   Function: MV_ServiceVoc
+
+   The card's service callback, from the cooperative TSM dispatch.
+   DMA cards: read the 8237 position for MV_ServiceVocIRQ(). The first call
+   after the playback start fills the buffer here and hands the mixing to
+   the IRQ. Non-DMA cards mix one page per call.
+---------------------------------------------------------------------*/
 
 void MV_ServiceVoc
    (
@@ -866,53 +1009,31 @@ void MV_ServiceVoc
    )
 
    {
-   int ahead;
-   int guard;
-
    if ( MV_DMAChannel >= 0 )
       {
+      unsigned flags;
       char *buffer;
-      int   dmapage;
-      int   lookahead;
+      int   pos;
 
-      // Clear the pages the DMA has played since the last call, then mix
-      // ahead of the DMA position.
-      MV_ServiceVocClose();
-
-      buffer  = ( char * )DMA_GetCurrentPos( MV_DMAChannel );
-      dmapage = ( ( unsigned )( buffer - MV_MixBuffer[ 0 ] ) ) >> MV_BuffShift;
-
-      MV_DeleteDeadVoices( dmapage );
-
-      lookahead = MV_NumberOfBuffers / 2;
-      if ( lookahead < 1 )
+      flags  = MV_Lock();
+      buffer = ( char * )DMA_GetCurrentPos( MV_DMAChannel );
+      pos    = buffer - MV_MixBuffer[ 0 ];
+      if ( ( pos >= 0 ) && ( pos < MV_BufferLength ) )
          {
-         lookahead = 1;
-         }
-
-      // If the DMA caught up to (or overran) the mix page, restart the fill
-      // window one page ahead of it.
-      ahead = ( MV_MixPage - dmapage + MV_NumberOfBuffers ) % MV_NumberOfBuffers;
-      if ( ( ahead == 0 ) || ( ahead > lookahead + 1 ) )
-         {
-         MV_MixPage = ( dmapage + 1 ) % MV_NumberOfBuffers;
-         }
-
-      // Fill pages [ dmapage+1 .. dmapage+lookahead ].
-      for ( guard = 0; guard < MV_NumberOfBuffers; guard++ )
-         {
-         ahead = ( MV_MixPage - dmapage + MV_NumberOfBuffers ) % MV_NumberOfBuffers;
-         if ( ahead > lookahead )
+         MV_CalUs  = MV_TIMER_US;
+         MV_CalPos = ( unsigned long )pos;
+         if ( !MV_IrqMix && MV_IrqArm )
             {
-            break;
-            }
-         MV_MixOnePage();
-         MV_MixPage++;
-         if ( MV_MixPage >= MV_NumberOfBuffers )
-            {
-            MV_MixPage -= MV_NumberOfBuffers;
+            MV_BytesPerUsQ20 = ( unsigned long )( ( ( unsigned long long )
+               MV_MixRate * ( unsigned )MV_SampleSize << 20 ) / 1000000u );
+            MV_BufferMask = ( MV_BufferLength & ( MV_BufferLength - 1 ) ) ?
+               0 : ( unsigned long )MV_BufferLength - 1u;
+            MV_IrqPage = pos >> MV_BuffShift;
+            MV_ServiceVocAt( MV_IrqPage, MV_IRQ_LOOKAHEAD );
+            MV_IrqMix = 1;
             }
          }
+      MV_Unlock( flags );
       }
    else
       {
@@ -1386,7 +1507,7 @@ VoiceNode *MV_GetVoice
    VoiceNode *voice;
    unsigned  flags;
 
-   flags = DisableInterrupts();
+   flags = MV_Lock();
 
    for( voice = VoiceList.next; voice != &VoiceList; voice = voice->next )
       {
@@ -1396,7 +1517,7 @@ VoiceNode *MV_GetVoice
          }
       }
 
-   RestoreInterrupts( flags );
+   MV_Unlock( flags );
 
    if ( voice == &VoiceList )
       {
@@ -1490,12 +1611,12 @@ int MV_Kill
       return( MV_Error );
       }
 
-   flags = DisableInterrupts();
+   flags = MV_Lock();
 
    voice = MV_GetVoice( handle );
    if ( voice == NULL )
       {
-      RestoreInterrupts( flags );
+      MV_Unlock( flags );
       MV_SetErrorCode( MV_VoiceNotFound );
       return( MV_Error );
       }
@@ -1504,7 +1625,7 @@ int MV_Kill
 
    MV_StopVoice( voice );
 
-   RestoreInterrupts( flags );
+   MV_Unlock( flags );
 
    if ( MV_CallBackFunc )
       {
@@ -1537,14 +1658,14 @@ int MV_VoicesPlaying
       return( 0 );
       }
 
-   flags = DisableInterrupts();
+   flags = MV_Lock();
 
    for( voice = VoiceList.next; voice != &VoiceList; voice = voice->next )
       {
       NumVoices++;
       }
 
-   RestoreInterrupts( flags );
+   MV_Unlock( flags );
 
    return( NumVoices );
    }
@@ -1572,7 +1693,7 @@ VoiceNode *MV_AllocVoice
       return( NULL );
       }
 
-   flags = DisableInterrupts();
+   flags = MV_Lock();
 
    // Check if we have any free voices
    if ( LL_Empty( &VoicePool, next, prev ) )
@@ -1597,13 +1718,13 @@ VoiceNode *MV_AllocVoice
    if ( LL_Empty( &VoicePool, next, prev ) )
       {
       // No free voices
-      RestoreInterrupts( flags );
+      MV_Unlock( flags );
       return( NULL );
       }
 
    voice = VoicePool.next;
    LL_Remove( voice, next, prev );
-   RestoreInterrupts( flags );
+   MV_Unlock( flags );
 
    // Find a free voice handle
    do
@@ -1644,7 +1765,7 @@ int MV_VoiceAvailable
       return( TRUE );
       }
 
-   flags = DisableInterrupts();
+   flags = MV_Lock();
 
    // check if we have a higher priority than a voice that is playing.
    voice = VoiceList.next;
@@ -1656,7 +1777,7 @@ int MV_VoiceAvailable
          }
       }
 
-   RestoreInterrupts( flags );
+   MV_Unlock( flags );
 
    if ( ( voice != &VoiceList ) && ( priority >= voice->priority ) )
       {
@@ -1697,7 +1818,7 @@ void MV_SetVoicePitch
    Sets the pitch for the voice associated with the specified handle.
 ---------------------------------------------------------------------*/
 
-int MV_SetPitch
+static int MV_SetPitch_Unlocked
    (
    int handle,
    int pitchoffset
@@ -1731,7 +1852,7 @@ int MV_SetPitch
    Sets the frequency for the voice associated with the specified handle.
 ---------------------------------------------------------------------*/
 
-int MV_SetFrequency
+static int MV_SetFrequency_Unlocked
    (
    int handle,
    int frequency
@@ -1798,7 +1919,7 @@ static void MV_SetVoiceMixMode
    unsigned flags;
    int test;
 
-   flags = DisableInterrupts();
+   flags = MV_Lock();
 
    test = T_DEFAULT;
    if ( MV_Bits == 8 )
@@ -1904,7 +2025,7 @@ static void MV_SetVoiceMixMode
          voice->mix = MV_Mix8BitMono;
       }
 
-   RestoreInterrupts( flags );
+   MV_Unlock( flags );
    }
 
 
@@ -1968,12 +2089,12 @@ int MV_EndLooping
       return( MV_Error );
       }
 
-   flags = DisableInterrupts();
+   flags = MV_Lock();
 
    voice = MV_GetVoice( handle );
    if ( voice == NULL )
       {
-      RestoreInterrupts( flags );
+      MV_Unlock( flags );
       MV_SetErrorCode( MV_VoiceNotFound );
       return( MV_Warning );
       }
@@ -1982,7 +2103,7 @@ int MV_EndLooping
    voice->LoopStart = NULL;
    voice->LoopEnd   = NULL;
 
-   RestoreInterrupts( flags );
+   MV_Unlock( flags );
 
    return( MV_Ok );
    }
@@ -1995,7 +2116,7 @@ int MV_EndLooping
    with the specified handle.
 ---------------------------------------------------------------------*/
 
-int MV_SetPan
+static int MV_SetPan_Unlocked
    (
    int handle,
    int vol,
@@ -2032,7 +2153,7 @@ int MV_SetPan
    with the specified handle.
 ---------------------------------------------------------------------*/
 
-int MV_Pan3D
+static int MV_Pan3D_Unlocked
    (
    int handle,
    int angle,
@@ -2073,7 +2194,7 @@ int MV_Pan3D
    Sets the level of reverb to add to mix.
 ---------------------------------------------------------------------*/
 
-void MV_SetReverb
+static void MV_SetReverb_Unlocked
    (
    int reverb
    )
@@ -2090,7 +2211,7 @@ void MV_SetReverb
    Sets the level of reverb to add to mix.
 ---------------------------------------------------------------------*/
 
-void MV_SetFastReverb
+static void MV_SetFastReverb_Unlocked
    (
    int reverb
    )
@@ -2143,7 +2264,7 @@ int MV_GetReverbDelay
    Sets the delay level of reverb to add to mix.
 ---------------------------------------------------------------------*/
 
-void MV_SetReverbDelay
+static void MV_SetReverbDelay_Unlocked
    (
    int delay
    )
@@ -2277,6 +2398,12 @@ int MV_StartPlayback
    int status;
    int buffer;
 
+   // The first MV_ServiceVoc() call after the start below hands the
+   // mixing to the IRQ again.
+   MV_IrqArm  = 0;
+   MV_IrqMix  = 0;
+   MV_IrqPage = -1;
+
    // Initialize the buffers
    ClearBuffer_DW( MV_MixBuffer[ 0 ], MV_Silence, TotalBufferSize >> 2 );
    for( buffer = 0; buffer < MV_NumberOfBuffers; buffer++ )
@@ -2408,6 +2535,12 @@ int MV_StartPlayback
       #endif
       }
 
+   // DMA cards: rate and channel are known, the IRQ may take the mixing.
+   if ( MV_DMAChannel >= 0 )
+      {
+      MV_IrqArm = 1;
+      }
+
    return( MV_Ok );
    }
 
@@ -2427,6 +2560,11 @@ void MV_StopPlayback
    VoiceNode   *voice;
    VoiceNode   *next;
    unsigned    flags;
+
+   // No IRQ mixing from here on (the IRQ is not running while we are),
+   // also not from a service call while the card stops.
+   MV_IrqArm = 0;
+   MV_IrqMix = 0;
 
    // Stop sound playback
    switch( MV_SoundCard )
@@ -2465,7 +2603,7 @@ void MV_StopPlayback
       }
 
    // Make sure all callbacks are done.
-   flags = DisableInterrupts();
+   flags = MV_Lock();
 
    for( voice = VoiceList.next; voice != &VoiceList; voice = next )
       {
@@ -2479,7 +2617,7 @@ void MV_StopPlayback
          }
       }
 
-   RestoreInterrupts( flags );
+   MV_Unlock( flags );
    }
 
 
@@ -3257,7 +3395,7 @@ void MV_CalcPanTable
    Sets the volume of digitized sound playback.
 ---------------------------------------------------------------------*/
 
-void MV_SetVolume
+static void MV_SetVolume_Unlocked
    (
    int volume
    )
@@ -3311,7 +3449,7 @@ void MV_SetCallBack
    Set the orientation of the left and right channels.
 ---------------------------------------------------------------------*/
 
-void MV_SetReverseStereo
+static void MV_SetReverseStereo_Unlocked
    (
    int setting
    )
@@ -3697,7 +3835,7 @@ int MV_Shutdown
       return( MV_Ok );
       }
 
-   flags = DisableInterrupts();
+   flags = MV_Lock();
 
    MV_KillAllVoices();
 
@@ -3744,7 +3882,7 @@ int MV_Shutdown
       #endif
       }
 
-   RestoreInterrupts( flags );
+   MV_Unlock( flags );
 
    // Free any voices we allocated
    DPMI_UnlockMemory( MV_Voices, MV_TotalMemory );
@@ -3894,4 +4032,77 @@ int MV_LockMemory
       }
 
    return( MV_Ok );
+   }
+
+
+/*---------------------------------------------------------------------
+   Voice and mixer setters, entered with MV_Lock() held so that the IRQ
+   mixer (MV_ServiceVocIRQ) never sees a half-updated voice or table.
+---------------------------------------------------------------------*/
+
+int MV_SetPitch( int handle, int pitchoffset )
+   {
+   unsigned flags = MV_Lock();
+   int      status = MV_SetPitch_Unlocked( handle, pitchoffset );
+   MV_Unlock( flags );
+   return( status );
+   }
+
+int MV_SetFrequency( int handle, int frequency )
+   {
+   unsigned flags = MV_Lock();
+   int      status = MV_SetFrequency_Unlocked( handle, frequency );
+   MV_Unlock( flags );
+   return( status );
+   }
+
+int MV_SetPan( int handle, int vol, int left, int right )
+   {
+   unsigned flags = MV_Lock();
+   int      status = MV_SetPan_Unlocked( handle, vol, left, right );
+   MV_Unlock( flags );
+   return( status );
+   }
+
+int MV_Pan3D( int handle, int angle, int distance )
+   {
+   unsigned flags = MV_Lock();
+   int      status = MV_Pan3D_Unlocked( handle, angle, distance );
+   MV_Unlock( flags );
+   return( status );
+   }
+
+void MV_SetReverb( int reverb )
+   {
+   unsigned flags = MV_Lock();
+   MV_SetReverb_Unlocked( reverb );
+   MV_Unlock( flags );
+   }
+
+void MV_SetFastReverb( int reverb )
+   {
+   unsigned flags = MV_Lock();
+   MV_SetFastReverb_Unlocked( reverb );
+   MV_Unlock( flags );
+   }
+
+void MV_SetReverbDelay( int delay )
+   {
+   unsigned flags = MV_Lock();
+   MV_SetReverbDelay_Unlocked( delay );
+   MV_Unlock( flags );
+   }
+
+void MV_SetVolume( int volume )
+   {
+   unsigned flags = MV_Lock();
+   MV_SetVolume_Unlocked( volume );
+   MV_Unlock( flags );
+   }
+
+void MV_SetReverseStereo( int setting )
+   {
+   unsigned flags = MV_Lock();
+   MV_SetReverseStereo_Unlocked( setting );
+   MV_Unlock( flags );
    }

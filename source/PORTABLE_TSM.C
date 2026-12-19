@@ -2,17 +2,14 @@
  * PORTABLE_TSM.C - application-space timer-service manager.
  *
  * Replaces the TSM that used to live in the DOS API (removed in API v20/21).
- * Services are now dispatched from the TSR0 hardware timer callback, which the
- * runtime raises on core0 from the high-frequency timer path (see
- * tsr_callback.h).  This turns the port's audio/timer services into real,
- * periodic, preemptive work instead of cooperative TSM_Yield dispatch - which
- * is what removes the old burst/underrun behaviour of Covox/DSS/SB.
+ * The TSR0 callback (44.1 kHz, core0 IRQ) advances a microsecond clock and
+ * runs the MultiVoc mixer of a DMA card (MV_ServiceVocIRQ). All other
+ * services are dispatched cooperatively from TSM_Yield.
  *
- * Concurrency note: because services now preempt the foreground from a real
- * core0 IRQ, foreground code that shares state with them must guard it with
- * DisableInterrupts()/RestoreInterrupts() (which PORTABLE_INTERRUPT.C now
- * implements as real PRIMASK cpsid).  The AudioLib already does this around its
- * voice list; game-side Sound[]/SoundOwner bookkeeping should do the same.
+ * Concurrency note: DisableInterrupts() (PORTABLE_INTERRUPT.C) only clears
+ * the guest IF; it does not mask the TSR0 IRQ. MULTIVOC.C guards its voice
+ * updates against the IRQ mixer itself (MV_Lock). Voice-stop callbacks from
+ * the IRQ are queued and run from TSM_Yield (MV_RunPendingCallbacks).
  */
 
 #include "tsm.h"
@@ -21,8 +18,8 @@
 
 /* Drains voice-stop callbacks deferred out of the TSR0 IRQ (see MULTIVOC.C). */
 extern void MV_RunPendingCallbacks(void);
-/* Native, IRQ-safe part of the audio service: clears consumed DMA pages. */
-extern void MV_ServiceVocClose(void);
+/* MultiVoc mixer for DMA cards, from the TSR0 IRQ (see MULTIVOC.C). */
+extern void MV_ServiceVocIRQ(void);
 
 #include <stdint.h>
 #include <string.h>
@@ -62,10 +59,10 @@ static inline void tsm_irq_restore(uint32_t pm)
 }
 
 /* ---- Cooperative dispatch (runs from TSM_Yield, in application context).
-   The mixer touches voice fields that the foreground rewrites live during
-   combat (MV_SetPitch / MV_Pan3D / MV_SetVoiceVolume, none of them masked),
-   so it must NOT run from the TSR0 IRQ or it reads half-updated voice state
-   and faults core0.  Dispatching here keeps it sequential with those edits. */
+   The services run here, sequential with the game. The MultiVoc mixer of a
+   DMA card is the exception: its service here only reads the 8237
+   position, and MV_ServiceVocIRQ() mixes from tsm_tsr0(). MULTIVOC.C keeps
+   the IRQ out of every foreground voice update (MV_Lock). */
 static void tsm_dispatch(void)
 {
     uint32_t now;
@@ -120,12 +117,13 @@ static void tsm_tsr0(void)
     g_now_us   += (g_frac_q16 >> 16);
     g_frac_q16 &= 0xFFFFu;
 
-    /* No port I/O here. MV_ServiceVocClose() reads the 8237 through ports
-       0x0C/0x03, and the firmware services DMA and the SB16 on DMA register
-       writes (sb16_sync). Doing that 44100 times a second from this IRQ
-       re-entered the SB16 output timeline while the foreground was inside
-       it, and the sound effects went silent. The page close now runs with
-       the mixer, from MV_ServiceVoc(). */
+    /* No port I/O here: the firmware services DMA and the SB16 on 8237
+       register accesses (sb16_sync), and doing that from this IRQ
+       re-entered the SB16 output while the foreground was inside it
+       (silent sound effects). The mixer extrapolates the DMA position
+       instead and only mixes when the DMA enters a new page. */
+    MV_ServiceVocIRQ();
+
     if (g_prev_tsr0)
         g_prev_tsr0();
 }
