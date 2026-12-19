@@ -120,10 +120,12 @@ static void tsm_tsr0(void)
     g_now_us   += (g_frac_q16 >> 16);
     g_frac_q16 &= 0xFFFFu;
 
-    /* Native page-close keeps the DMA from replaying stale audio even while
-       the foreground is blocked (disk I/O) and the cooperative mixer stalls. */
-    MV_ServiceVocClose();
-
+    /* No port I/O here. MV_ServiceVocClose() reads the 8237 through ports
+       0x0C/0x03, and the firmware services DMA and the SB16 on DMA register
+       writes (sb16_sync). Doing that 44100 times a second from this IRQ
+       re-entered the SB16 output timeline while the foreground was inside
+       it, and the sound effects went silent. The page close now runs with
+       the mixer, from MV_ServiceVoc(). */
     if (g_prev_tsr0)
         g_prev_tsr0();
 }

@@ -814,14 +814,13 @@ static void MV_MixOnePage
 /*---------------------------------------------------------------------
    Function: MV_ServiceVocClose
 
-   Lightweight, fully-native part of the service that is safe to run from
-   the TSR0 timer IRQ.  It only tracks the DMA read pointer and clears the
-   pages the card has already played back to silence, advancing MV_PlayPage.
-   This "closes" consumed ranges so that if the cooperative mixer is starved
-   (e.g. the foreground is blocked in a synchronous disk read) the DMA replays
-   silence instead of stale audio - no echo and no dragged-out note tails.
-   It touches no voice state, calls no game callback, and never yields, so it
-   cannot race the foreground's voice-field updates.
+   Tracks the DMA read pointer and clears the pages the card has already
+   played back to silence, advancing MV_PlayPage, so the DMA replays silence
+   rather than stale audio. It touches no voice state and calls no game
+   callback. It reads the 8237 through I/O ports, so it must not run from the
+   TSR0 IRQ: the firmware services DMA and the SB16 on those port writes, and
+   doing that from the IRQ re-entered the SB16 output while the foreground was
+   inside it (silent sound effects). MV_ServiceVoc() calls it first.
 ---------------------------------------------------------------------*/
 
 void MV_ServiceVocClose
@@ -876,11 +875,13 @@ void MV_ServiceVoc
       int   dmapage;
       int   lookahead;
 
+      // Clear the pages the DMA has played since the last call, then mix
+      // ahead of the DMA position.
+      MV_ServiceVocClose();
+
       buffer  = ( char * )DMA_GetCurrentPos( MV_DMAChannel );
       dmapage = ( ( unsigned )( buffer - MV_MixBuffer[ 0 ] ) ) >> MV_BuffShift;
 
-      // MV_PlayPage / consumed-page clearing is handled natively by
-      // MV_ServiceVocClose() from the TSR0 IRQ; here we only mix ahead.
       MV_DeleteDeadVoices( dmapage );
 
       lookahead = MV_NumberOfBuffers / 2;
